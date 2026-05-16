@@ -1,5 +1,7 @@
 using FluentValidation;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Primitives;
 using TodoApp.Data;
 using TodoApp.Middleware;
 using TodoApp.Models;
@@ -9,32 +11,63 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddDbContext<TodoDbContext>(options =>
     options.UseInMemoryDatabase("TodoDb"));
 
+builder.Services.AddMemoryCache();
+
 builder.Services.AddValidatorsFromAssemblyContaining<Program>();
 
 var app = builder.Build();
+
+var cacheExpiry = TimeSpan.FromMinutes(5);
+var evictionTokenSource = new CancellationTokenSource();
+
+void InvalidateTodoCache()
+{
+    var previous = Interlocked.Exchange(ref evictionTokenSource, new CancellationTokenSource());
+    previous.Cancel();
+    previous.Dispose();
+}
+
+MemoryCacheEntryOptions CacheOptions() => new MemoryCacheEntryOptions()
+    .SetAbsoluteExpiration(cacheExpiry)
+    .AddExpirationToken(new CancellationChangeToken(evictionTokenSource.Token));
 
 app.UseMiddleware<AIAgentHeaderMiddleware>();
 app.UseHttpsRedirection();
 
 var todos = app.MapGroup("/api/todos");
 
-todos.MapGet("/", async (TodoDbContext db, TodoStatus? status, TodoPriority? priority) =>
+todos.MapGet("/", async (TodoDbContext db, IMemoryCache cache, TodoStatus? status, TodoPriority? priority) =>
 {
-    var query = db.Todos.AsQueryable();
+    var key = $"todos:list:status={status?.ToString() ?? "any"}:priority={priority?.ToString() ?? "any"}";
 
-    if (status.HasValue)
-        query = query.Where(t => t.Status == status.Value);
+    return await cache.GetOrCreateAsync(key, async entry =>
+    {
+        entry.SetOptions(CacheOptions());
 
-    if (priority.HasValue)
-        query = query.Where(t => t.Priority == priority.Value);
+        var query = db.Todos.AsQueryable();
 
-    return await query.OrderByDescending(t => t.Priority).ThenBy(t => t.DueDate).ToListAsync();
+        if (status.HasValue)
+            query = query.Where(t => t.Status == status.Value);
+
+        if (priority.HasValue)
+            query = query.Where(t => t.Priority == priority.Value);
+
+        return await query.OrderByDescending(t => t.Priority).ThenBy(t => t.DueDate).ToListAsync();
+    });
 });
 
-todos.MapGet("/{id:int}", async (int id, TodoDbContext db) =>
-    await db.Todos.FindAsync(id) is { } todo
-        ? Results.Ok(todo)
-        : Results.NotFound());
+todos.MapGet("/{id:int}", async (int id, TodoDbContext db, IMemoryCache cache) =>
+{
+    var key = $"todos:item:{id}";
+
+    var todo = await cache.GetOrCreateAsync(key, async entry =>
+    {
+        entry.SetOptions(CacheOptions());
+        return await db.Todos.FindAsync(id);
+    });
+
+    return todo is not null ? Results.Ok(todo) : Results.NotFound();
+});
 
 todos.MapPost("/", async (CreateTodoRequest request, IValidator<CreateTodoRequest> validator, TodoDbContext db) =>
 {
@@ -53,6 +86,7 @@ todos.MapPost("/", async (CreateTodoRequest request, IValidator<CreateTodoReques
 
     db.Todos.Add(todo);
     await db.SaveChangesAsync();
+    InvalidateTodoCache();
 
     return Results.Created($"/api/todos/{todo.Id}", todo);
 });
@@ -73,6 +107,7 @@ todos.MapPut("/{id:int}", async (int id, UpdateTodoRequest request, IValidator<U
     if (request.DueDate.HasValue) todo.DueDate = request.DueDate.Value;
 
     await db.SaveChangesAsync();
+    InvalidateTodoCache();
     return Results.Ok(todo);
 });
 
@@ -83,6 +118,7 @@ todos.MapDelete("/{id:int}", async (int id, TodoDbContext db) =>
 
     db.Todos.Remove(todo);
     await db.SaveChangesAsync();
+    InvalidateTodoCache();
     return Results.NoContent();
 });
 
